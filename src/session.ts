@@ -364,6 +364,8 @@ export interface SetAutoAttachOptions {
 export class Session {
 
     #parent?: Session;
+    readonly #attachedSessions = new Map<Protocol.Target.SessionID, SessionWithId>();
+    readonly #lifetime = new AbortController();
 
     readonly #emitter = new EventEmitter<Events>();
 
@@ -388,12 +390,26 @@ export class Session {
     #trackExecutionContextsEnabled = false;
     #autoAttachToRelatedTargetsEnabled = false;
 
-    #cleanup() {
+    #cleanup(reason: Events['session-detached'][1]) {
+        if (this.#lifetime.signal.aborted) return;
+        this.#lifetime.abort();
+        for (const child of this.#attachedSessions.values()) {
+            child.#cleanup(reason);
+        }
         this.#exposeFunctions.forEach(exposeFunction => {
             if ('removeHandler' in exposeFunction) {
                 exposeFunction.removeHandler();
             }
+            if ('didFrameNavigate' in exposeFunction) {
+                this.webContents.off('did-frame-navigate', exposeFunction.didFrameNavigate);
+            }
         });
+        this.#exposeFunctions.clear();
+        if (this.#parent && this.id) {
+            this.#parent.#attachedSessions.delete(this.id);
+            this.#emitter.emit('session-detached', this as SessionWithId, reason);
+            this.#parent.#emitter.emit('session-detached', this as SessionWithId, reason);
+        }
     }
 
     /**
@@ -752,6 +768,7 @@ export class Session {
         }
 
         const { browserContextId, type } = (await this.getTargetInfo());
+        if (this.#lifetime.signal.aborted) return false;
 
         const filter: Protocol.Target.TargetFilter | undefined = options?.targetTypes?.map?.(type => ({ type }));
 
@@ -760,49 +777,27 @@ export class Session {
         increamentMaxListeners(this.#emitter, 'Target.targetCreated');
         increamentMaxListeners(this.#emitter, 'Target.targetDestroyed');
 
-        const attachedSessions = new Map<Protocol.Target.SessionID, SessionWithId>();
-
-        increamentMaxListeners(this.webContents.debugger, 'detached');
-        this.webContents.debugger.on('detach', () => {
-            attachedSessions.forEach(session => {
-                if (session.id) {
-                    this.#emitter.emit('session-detached', session, 'web-contents detached');
-                }
-            });
-            attachedSessions.clear();
-        });
-
-        increamentMaxListeners(this.webContents, 'destroyed');
-        this.webContents.on('destroyed', () => {
-            attachedSessions.forEach(session => {
-                if (session.id) {
-                    this.#emitter.emit('session-detached', session, 'web-contents destroyed');
-                }
-            });
-            attachedSessions.clear();
-        });
-
         this.#emitter
             .prependListener('Target.attachedToTarget', async ({ sessionId, targetInfo }) => {
-                const session = await Session.fromSessionId(this.webContents, sessionId);
+                if (this.#attachedSessions.has(sessionId)) return;
+                // Register ownership before another protocol event can detach this child.
+                const session = new Session(this.webContents, sessionId) as SessionWithId;
                 try {
                     session.#parent = this;
                     session.#scriptOptions = { ...this.#scriptOptions };
 
-                    attachedSessions.set(sessionId, session);
+                    this.#attachedSessions.set(sessionId, session);
 
                     session.#target = { ...targetInfo, id: targetInfo.targetId, initialURL: targetInfo.url } as Target;
 
                     const initializationTasks: Promise<unknown>[] = [];
-                    initializationTasks.push(this.#emit('session-attached', session, initializationTasks));
-
-                    let parent = this.parent;
-                    while (parent) {
-                        initializationTasks.push(parent.#emit('session-attached', session, initializationTasks));
-                        parent = parent.parent;
+                    const observers = new Set<Session>([this]);
+                    for (let parent = this.parent; parent; parent = parent.parent) {
+                        observers.add(parent);
                     }
-                    if (this.webContents.cdp && this.webContents.cdp !== this) {
-                        initializationTasks.push(this.webContents.cdp.#emit('session-attached', session, initializationTasks));
+                    if (this.webContents.cdp) observers.add(this.webContents.cdp);
+                    for (const observer of observers) {
+                        initializationTasks.push(observer.#emit('session-attached', session, initializationTasks));
                     }
 
                     if (options?.recursive) {
@@ -810,9 +805,8 @@ export class Session {
                     }
 
                     if (targetInfo.type === 'service_worker') {
-                        const controller = new AbortController();
                         const registrationController = new AbortController();
-                        controller.signal.addEventListener('abort', () => registrationController.abort());
+                        session.#lifetime.signal.addEventListener('abort', () => registrationController.abort(), { once: true });
 
                         let version: ServiceWorkerVersion | undefined = undefined;
                         const registrationMap = new Map<Protocol.ServiceWorker.RegistrationID, Protocol.ServiceWorker.ServiceWorkerRegistration>();
@@ -833,7 +827,6 @@ export class Session {
                             }
                         }, { signal: registrationController.signal });
 
-                        this.#emitter.once('session-detached', () => controller.abort());
                         increamentMaxListeners(this.#emitter, 'ServiceWorker.workerVersionUpdated');
 
                         const onRestarted = () => {
@@ -885,17 +878,17 @@ export class Session {
                                     }
                                     onUpdated(version);
                                 }
-                            }, { signal: controller.signal })
+                            }, { signal: session.#lifetime.signal })
                             .send('ServiceWorker.enable');
                     }
                     await Promise.race([Promise.allSettled(initializationTasks), new Promise(resolve => setTimeout(resolve, options?.timeout ?? 100))]);
                 } finally {
-                    if (targetInfo.type === 'iframe') {
+                    if (targetInfo.type === 'iframe' && !session.#lifetime.signal.aborted) {
                         // Fix for isolated iframes that won't load without Runtime.runIfWaitingForDebugger
                         // This command must be executed in the parent session to resume iframe execution
                         await this.send('Runtime.runIfWaitingForDebugger');
                     }
-                    await session.send('Runtime.runIfWaitingForDebugger');
+                    if (!session.#lifetime.signal.aborted) await session.send('Runtime.runIfWaitingForDebugger');
                 }
             })
             .prependListener('Target.targetCreated', async ({ targetInfo }) => {
@@ -914,23 +907,14 @@ export class Session {
                     await this.send('Target.attachToTarget', { targetId: targetInfo.targetId, flatten: true });
                 }
             })
-            .prependListener('Target.detachedFromTarget', async ({ sessionId }) => {
-                const session = attachedSessions.get(sessionId);
-                if (session) {
-                    session.#cleanup();
-                    attachedSessions.delete(sessionId);
-                    session.#emitter.emit('session-detached', session, 'detached');
-                    this.#emitter.emit('session-detached', session, 'detached');
-                }
+            .prependListener('Target.detachedFromTarget', ({ sessionId }) => {
+                const child = this.#attachedSessions.get(sessionId);
+                if (child) child.#cleanup('detached');
             })
-            .prependListener('Target.targetDestroyed', async ({ targetId }) => {
-                attachedSessions.forEach(session => {
-                    if (session.id && session.target.id === targetId) {
-                        attachedSessions.delete(session.id);
-                        session.#emitter.emit('session-detached', session, 'destroyed');
-                        this.#emitter.emit('session-detached', session, 'destroyed');
-                    }
-                });
+            .prependListener('Target.targetDestroyed', ({ targetId }) => {
+                for (const child of this.#attachedSessions.values()) {
+                    if (child.target.id === targetId) child.#cleanup('destroyed');
+                }
             });
 
         await this.send('Target.setAutoAttach', {
@@ -979,7 +963,7 @@ export class Session {
         }
 
         this.#targetInfoPr = this.send('Target.getTargetInfo').then(({ targetInfo }) => { // NOSONAR
-            this.#target = { ...targetInfo, id: targetInfo.targetId, initialURL: targetInfo.url } as Target;
+            this.#target ??= { ...targetInfo, id: targetInfo.targetId, initialURL: targetInfo.url } as Target;
             return targetInfo;
         });
 
@@ -988,8 +972,14 @@ export class Session {
             return this.#domains;
         });
 
-        increamentMaxListeners(webContents.debugger, 'message');
-        webContents.debugger.on('message', (_, method, params, sessionId) => {
+        const transport = webContents.debugger;
+        const onMessage = (_: Electron.Event, method: string, params: Record<string, unknown>, sessionId?: string) => {
+            if (this.#lifetime.signal.aborted) return;
+            // Explicitly attached sessions may have no parent Session to handle their detach.
+            if (this.id && !this.#parent) {
+                if (method === 'Target.detachedFromTarget' && params.sessionId === this.id) this.#cleanup('detached');
+                if (method === 'Target.targetDestroyed' && params.targetId === this.#target?.id) this.#cleanup('destroyed');
+            }
             if (this.id === undefined && sessionId) {
                 return;
             }
@@ -997,9 +987,27 @@ export class Session {
                 return;
             }
             this.#emitter.emit(method as keyof ProtocolMapping.Events, params, sessionId || undefined);
-        });
-
-        webContents.on('destroyed', () => this.#cleanup());
+        };
+        const onDetach = () => {
+            if (this.id) {
+                this.#cleanup('web-contents detached');
+            } else {
+                // The root is bound to the WebContents. Child IDs belong to this debugger connection.
+                for (const child of this.#attachedSessions.values()) child.#cleanup('web-contents detached');
+            }
+        };
+        const onDestroyed = () => this.#cleanup('web-contents destroyed');
+        increamentMaxListeners(transport, 'message');
+        increamentMaxListeners(transport, 'detach');
+        increamentMaxListeners(webContents, 'destroyed');
+        transport.on('message', onMessage);
+        transport.on('detach', onDetach);
+        webContents.on('destroyed', onDestroyed);
+        this.#lifetime.signal.addEventListener('abort', () => {
+            transport.off('message', onMessage);
+            transport.off('detach', onDetach);
+            webContents.off('destroyed', onDestroyed);
+        }, { once: true });
     }
 
     /**
@@ -1187,6 +1195,7 @@ export class Session {
     async detach() {
         if (this.id) {
             await this.webContents.debugger.sendCommand('Target.detachFromTarget', { sessionId: this.id });
+            this.#cleanup('detached');
         } else if (this.webContents.debugger.isAttached()) {
             this.webContents.debugger.detach();
         }
@@ -1626,9 +1635,6 @@ export class Session {
                     throw new Error(`Electron mode does not support target type: ${targetInfo.type}`);
             }
         }
-        increamentMaxListeners(this.webContents, 'destroyed');
-        this.webContents.on('destroyed', () => this.#exposeFunctions.delete(name));
-
         const isUnexceptedError = (error: unknown) => error instanceof Error && (error.message !== 'target closed while handling command' && error.message !== 'Cannot find context with specified id')
         const logUnexceptedError = (error: unknown, options?: { type: 'error' | 'warn' | 'info', message?: string }) => {
             if (isUnexceptedError(error)) {
