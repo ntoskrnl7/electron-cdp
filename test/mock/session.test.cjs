@@ -506,6 +506,86 @@ test('auto-attached sessions inherit session-level script defaults', async () =>
   assert.match(command.params.expression, /__attachedSessionDefaultScript/);
 });
 
+function attachTarget(webContents, parent, id, type) {
+  const child = new Promise(resolve => {
+    const onAttached = session => {
+      parent.off('session-attached', onAttached);
+      resolve(session);
+    };
+    parent.on('session-attached', onAttached);
+  });
+  webContents.debugger.emit('message', {}, 'Target.attachedToTarget', {
+    sessionId: id, targetInfo: { targetId: id, type, url: 'about:blank' },
+  }, parent.id);
+  return child;
+}
+
+function transportListeners(webContents) {
+  return [
+    webContents.debugger.listenerCount('message'),
+    webContents.debugger.listenerCount('detach'),
+    webContents.listenerCount('destroyed'),
+  ];
+}
+
+test('nested attach reaches each ancestor once and releases descendants when only the parent detaches', async () => {
+  const wc = createMockWebContents();
+  const root = attach(wc);
+  await root.setAutoAttach();
+  const baseline = transportListeners(wc);
+  const calls = [];
+  root.on('session-attached', child => calls.push(['root', child.id]));
+  const frame = await attachTarget(wc, root, 'frame', 'iframe');
+  await frame.setAutoAttach();
+  frame.on('session-attached', child => calls.push(['frame', child.id]));
+  const worker = await attachTarget(wc, frame, 'worker', 'worker');
+  assert.deepEqual(calls, [['root', 'frame'], ['frame', 'worker'], ['root', 'worker']]);
+
+  const received = [];
+  root.on('Runtime.executionContextsCleared', () => received.push('root'));
+  worker.on('Runtime.executionContextsCleared', () => received.push('worker'));
+  wc.debugger.emit('message', {}, 'Target.detachedFromTarget', { sessionId: frame.id });
+  wc.debugger.emit('message', {}, 'Runtime.executionContextsCleared', {}, worker.id);
+  wc.debugger.emit('message', {}, 'Runtime.executionContextsCleared', {});
+  assert.deepEqual(received, ['root']);
+  assert.deepEqual(transportListeners(wc), baseline);
+});
+
+test('an independently attached parent also notifies the main session and releases its listeners', async () => {
+  const wc = createMockWebContents();
+  const root = attach(wc);
+  const baseline = transportListeners(wc);
+  const independent = await Session.fromSessionId(wc, 'independent');
+  await independent.setAutoAttach();
+  const calls = [];
+  root.on('session-attached', child => calls.push(child.id));
+  const worker = await attachTarget(wc, independent, 'worker', 'worker');
+  const reasons = [];
+  worker.on('session-detached', (_, reason) => reasons.push(reason));
+  wc.debugger.emit('message', {}, 'Target.targetDestroyed', { targetId: worker.target.id }, independent.id);
+  wc.debugger.emit('message', {}, 'Target.detachedFromTarget', { sessionId: worker.id }, independent.id);
+  assert.deepEqual(calls, ['worker']);
+  assert.deepEqual(reasons, ['destroyed']);
+  await independent.detach();
+  assert.deepEqual(transportListeners(wc), baseline);
+});
+
+test('closing the debugger or WebContents releases active children without a per-target detach', async () => {
+  for (const event of ['detach', 'destroyed']) {
+    const wc = createMockWebContents();
+    const root = attach(wc);
+    await root.setAutoAttach();
+    const baseline = transportListeners(wc);
+    const child = await attachTarget(wc, root, 'child', 'worker');
+    const detached = [];
+    root.on('session-detached', (session, reason) => detached.push([session.id, reason]));
+    if (event === 'detach') wc.debugger.emit('detach', {}, 'canceled_by_user');
+    else wc.emit('destroyed');
+    assert.deepEqual(detached, [[child.id, event === 'detach' ? 'web-contents detached' : 'web-contents destroyed']]);
+    assert.deepEqual(transportListeners(wc), event === 'detach' ? baseline : [0, 0, 0]);
+  }
+});
+
 test('ExecutionContext.evaluate converts CDP exception details into thrown objects', async () => {
   const webContents = createMockWebContents();
   const session = new Session(webContents);

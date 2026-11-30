@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-11-30
+
+### Fixed
+- Deliver one `session-attached` notification per observer for nested iframe and worker targets.
+- Release child debugger listeners on detach, including when a parent target closes before its children.
+
 ## [0.4.11] - 2026-11-03
 
 ### Fixed
