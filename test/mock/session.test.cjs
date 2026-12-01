@@ -528,6 +528,22 @@ function transportListeners(webContents) {
   ];
 }
 
+test('discovery controls shared worker attachment and auto-attached sessions still detach', async () => {
+  for (const discoverTargets of [undefined, false]) {
+    const wc = createMockWebContents();
+    const root = attach(wc);
+    await root.setAutoAttach({ discoverTargets });
+    const commands = wc.debugger.commands;
+    assert.equal(commands.filter(c => c.method === 'Target.setDiscoverTargets').length, discoverTargets === false ? 0 : 1);
+    wc.debugger.emit('message', {}, 'Target.targetCreated', { targetInfo: { targetId: 'shared', type: 'shared_worker' } });
+    assert.equal(commands.filter(c => c.method === 'Target.attachToTarget').length, discoverTargets === false ? 0 : 1);
+    const baseline = transportListeners(wc);
+    const child = await attachTarget(wc, root, 'dedicated', 'worker');
+    wc.debugger.emit('message', {}, 'Target.detachedFromTarget', { sessionId: child.id });
+    assert.deepEqual(transportListeners(wc), baseline);
+  }
+});
+
 test('nested attach reaches each ancestor once and releases descendants when only the parent detaches', async () => {
   const wc = createMockWebContents();
   const root = attach(wc);

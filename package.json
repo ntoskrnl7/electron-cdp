@@ -1,6 +1,6 @@
 {
   "name": "electron-cdp-utils",
-  "version": "0.4.12",
+  "version": "0.4.13",
   "author": "ntoskrnl7@gmail.com",
   "license": "ISC",
   "main": "index.js",
@@ -16,19 +16,19 @@
   },
   "dependencies": {
     "buffer": "^6.0.3",
-    "devtools-protocol": "^0.0.1629771",
+    "devtools-protocol": "^0.0.1758431",
     "events": "^3.3.0",
-    "superjson": "2.2.6"
+    "superjson": "2.2.7"
   },
   "devDependencies": {
-    "@babel/preset-typescript": "^7.28.5",
-    "concurrently": "^9.2.1",
-    "electron": "^42.0.1",
-    "esbuild": "^0.28.0",
-    "eslint": "^10.3.0",
-    "oxlint": "^1.64.0",
-    "typescript": "^6.0.3",
-    "typescript-eslint": "^8.59.3"
+    "concurrently": "^10.0.7",
+    "electron": "^45.5.0",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.16.0",
+    "oxlint": "^1.96.0",
+    "semver": "^7.8.6",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
   },
   "sideEffects": [
     "SuperJSON.browser.js"

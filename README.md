@@ -605,7 +605,7 @@ const result = await session.evaluate((data) => {
 
 ## Requirements
 
-- Node.js 22.12+ for the current Electron 42 development/test setup
+- Use a current Node.js 22 or 24 release for development and tests with Electron 45.
 - Electron 42+
 - TypeScript 5.4+ for TypeScript projects
 
