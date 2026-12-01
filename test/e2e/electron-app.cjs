@@ -185,6 +185,8 @@ async function main() {
   };
 
   debug('evaluate main frame');
+  // Count only the frame calls below, independently of earlier execution-context evaluations.
+  await window.webContents.mainFrame.executeJavaScript('globalThis.__setupFrameScriptRuns = 0');
   const frameReturnedComplex = await window.webContents.mainFrame.evaluate(() => ({
     date: new Date('2025-02-03T04:05:06.000Z'),
     map: new Map([['frame', 1]]),

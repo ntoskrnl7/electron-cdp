@@ -344,6 +344,9 @@ export interface SetAutoAttachOptions {
      */
     targetTypes?: Target['type'][];
 
+    /** Subscribe to target discovery and attach to discovered shared workers. Defaults to true. */
+    discoverTargets?: boolean;
+
     /**
      * Whether to attach to related targets recursively.
      *
@@ -771,10 +774,10 @@ export class Session {
         if (this.#lifetime.signal.aborted) return false;
 
         const filter: Protocol.Target.TargetFilter | undefined = options?.targetTypes?.map?.(type => ({ type }));
+        const discoverTargets = options?.discoverTargets ?? true;
 
         increamentMaxListeners(this.#emitter, 'Target.attachedToTarget');
         increamentMaxListeners(this.#emitter, 'Target.detachedFromTarget');
-        increamentMaxListeners(this.#emitter, 'Target.targetCreated');
         increamentMaxListeners(this.#emitter, 'Target.targetDestroyed');
 
         this.#emitter
@@ -891,22 +894,6 @@ export class Session {
                     if (!session.#lifetime.signal.aborted) await session.send('Runtime.runIfWaitingForDebugger');
                 }
             })
-            .prependListener('Target.targetCreated', async ({ targetInfo }) => {
-                //
-                // Ignore targets from other browser contexts.
-                //
-                if (targetInfo.browserContextId !== browserContextId) {
-                    return;
-                }
-
-                //
-                // The shared worker is not automatically attached via the Target.setAutoAttach command,
-                // so we attach it directly here.
-                //
-                if (targetInfo.type === 'shared_worker') {
-                    await this.send('Target.attachToTarget', { targetId: targetInfo.targetId, flatten: true });
-                }
-            })
             .prependListener('Target.detachedFromTarget', ({ sessionId }) => {
                 const child = this.#attachedSessions.get(sessionId);
                 if (child) child.#cleanup('detached');
@@ -917,6 +904,15 @@ export class Session {
                 }
             });
 
+        if (discoverTargets) {
+            increamentMaxListeners(this.#emitter, 'Target.targetCreated');
+            this.#emitter.prependListener('Target.targetCreated', async ({ targetInfo }) => {
+                if (targetInfo.browserContextId === browserContextId && targetInfo.type === 'shared_worker') {
+                    await this.send('Target.attachToTarget', { targetId: targetInfo.targetId, flatten: true });
+                }
+            });
+        }
+
         await this.send('Target.setAutoAttach', {
             autoAttach: true,
             flatten: true,
@@ -924,20 +920,14 @@ export class Session {
             filter
         });
 
-        //
-        // The shared worker does not trigger the `Target.targetCreated` event for the current debugger session,
-        // so we set it up to receive the creation event for the shared worker through the `Target.setDiscoverTargets` command.
-        //
-        try {
-            await this.send('Target.setDiscoverTargets', { discover: true, filter });
-        } catch (error) {
-            //
-            // Target.setDiscoverTargets should succeed for 'page' and 'iframe' types.
-            // For other types, it's expected to fail with "Not Allowed" error.
-            // Only log warnings when it fails for page/iframe types where success is expected.
-            //
-            if (type === 'page' || type === 'iframe') {
-                console.warn('Failed to `Target.setDiscoverTargets` command:', error);
+        if (discoverTargets) {
+            try {
+                await this.send('Target.setDiscoverTargets', { discover: true, filter });
+            } catch (error) {
+                // Worker targets can reject discovery because they do not support it.
+                if (type === 'page' || type === 'iframe') {
+                    console.warn('Failed to `Target.setDiscoverTargets` command:', error);
+                }
             }
         }
 

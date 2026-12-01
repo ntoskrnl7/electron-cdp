@@ -318,6 +318,7 @@ Enables automatic attachment to related targets like iframes, workers, and other
 
 **Options:**
 - `targetTypes?: Target['type'][]` - Specific target types to attach to
+- `discoverTargets?: boolean` - Subscribe to target discovery and attach discovered shared workers. Defaults to `true`. Set to `false` when the caller manages shared worker discovery.
 - `recursive?: boolean` - Whether to recursively attach to targets created by attached targets
 
 **Returns:** Promise that resolves to `true` if enabled, `false` if already enabled
