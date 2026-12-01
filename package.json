@@ -11,6 +11,7 @@
     "lint:ox": "oxlint src",
     "test": "npm run build && npm run test:mock && npm run test:e2e",
     "test:mock": "node --test test/mock/*.test.cjs",
+    "pretest:e2e": "install-electron",
     "test:e2e": "node --test test/e2e/*.test.cjs",
     "prepublishOnly": "npm run build"
   },
